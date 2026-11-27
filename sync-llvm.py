@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Final, Mapping, Sequence
@@ -30,6 +31,7 @@ if hasattr(sys.stdout, 'reconfigure'):
         pass
 
 SOURCE_LLVM_URL: Final[str] = 'https://android.googlesource.com/toolchain/llvm-project'
+PREBUILTS_BASE_URL: Final[str] = 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86'
 DEFAULT_TARGET_REPO: Final[str] = 'nekoshirro/Alchemist-LLVM'
 DEFAULT_TARGET_USER: Final[str] = 'nekoshirro'
 DEFAULT_AUTHOR_NAME: Final[str] = 'Hafidz Muzakky'
@@ -43,7 +45,7 @@ KNOWN_ANDROID_BRANCHES: Final[Mapping[str, str]] = {
     '21': 'mirror-goog-llvm-r574158-release',
     '22': 'mirror-goog-llvm-r596125-release',
     '23': 'mirror-google-llvm-r614150-release',
-    '24': 'upstream-main',
+    '24': 'mirror-goog-llvm-r639965-release',
 }
 
 # Known stable AndroidVersion.txt fallbacks if prebuilt discovery fails
@@ -53,7 +55,7 @@ KNOWN_ANDROID_VERSIONS: Final[Mapping[str, str]] = {
     '21': '21.0.0',
     '22': '22.0.2',
     '23': '23.0.1',
-    '24': '24.0.0-rc1',
+    '24': '24.0.1',
 }
 
 
@@ -145,12 +147,94 @@ def normalize_version(ver: str) -> str:
     return v
 
 
-def resolve_branch_for_version(version: str, remote_heads: Mapping[str, str]) -> str | None:
-    """Resolve the best matching android.googlesource.com branch for a Clang version."""
-    fallback = KNOWN_ANDROID_BRANCHES.get(version)
+def is_trunk_branch(source_branch: str) -> bool:
+    """Return True when syncing an unreleased trunk branch rather than an AOSP release branch."""
+    return source_branch in {'upstream-main', 'main', 'master'}
 
-    if version == '24':
-        return 'upstream-main' if 'upstream-main' in remote_heads else (fallback or 'upstream-main')
+
+def _fetch_googlesource_json(url: str) -> dict:
+    """Fetch and parse a JSON endpoint from android.googlesource.com (stripping XSSI guard)."""
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read().decode('utf-8', errors='replace')
+    if raw.startswith(")]}'"):
+        raw = raw[4:]
+    return json.loads(raw)
+
+
+def discover_prebuilt_versions() -> dict[str, tuple[str, str]]:
+    """Discover latest AOSP Clang (rev, version) per major version from main-kernel prebuilts."""
+    tree_url = f"{PREBUILTS_BASE_URL}/+/refs/heads/main-kernel/?format=JSON"
+    try:
+        tree = _fetch_googlesource_json(tree_url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] Failed to discover prebuilt Clang versions from AOSP: {exc}", flush=True)
+        return {}
+
+    candidates: list[tuple[int, str, str]] = []
+    for entry in tree.get('entries', []):
+        name = entry.get('name', '')
+        match = re.match(r'^clang-(r(\d+)[a-z]?)$', name)
+        if match:
+            rev = match.group(1)
+            rev_digits = int(match.group(2))
+            candidates.append((rev_digits, rev, name))
+
+    discovered: dict[str, tuple[int, str, str]] = {}
+    for rev_digits, rev, dir_name in candidates:
+        av_url = f"{PREBUILTS_BASE_URL}/+/refs/heads/main-kernel/{dir_name}/AndroidVersion.txt?format=TEXT"
+        try:
+            req = urllib.request.Request(av_url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                raw = base64.b64decode(resp.read()).decode('utf-8', errors='replace')
+            ver_str = ''
+            for line in raw.splitlines():
+                stripped = line.strip()
+                if re.match(r'^\d+\.\d+\.\d+', stripped):
+                    ver_str = stripped.split()[0]
+                    break
+            if not ver_str:
+                continue
+            major = ver_str.split('.')[0]
+            prev = discovered.get(major)
+            if prev is None or (rev_digits, rev) > (prev[0], prev[1]):
+                discovered[major] = (rev_digits, rev, ver_str)
+        except Exception:  # noqa: BLE001
+            continue
+
+    return {major: (rev, ver) for major, (_, rev, ver) in discovered.items()}
+
+
+def find_release_branch_for_rev(rev: str, remote_heads: Mapping[str, str]) -> str | None:
+    """Find an AOSP release branch matching an rXXXXXX revision in remote_heads."""
+    exact_pat = re.compile(rf'^(?:mirror-goog(?:le)?-)?llvm-{re.escape(rev)}-release$')
+    for branch in remote_heads:
+        if exact_pat.match(branch):
+            return branch
+
+    rev_base = re.sub(r'[a-z]+$', '', rev)
+    if rev_base != rev:
+        base_pat = re.compile(rf'^(?:mirror-goog(?:le)?-)?llvm-{re.escape(rev_base)}-release$')
+        for branch in remote_heads:
+            if base_pat.match(branch):
+                return branch
+
+    return None
+
+
+def resolve_branch_for_version(
+    version: str,
+    remote_heads: Mapping[str, str],
+    prebuilt_map: Mapping[str, tuple[str, str]] | None = None,
+) -> str | None:
+    """Resolve the best matching android.googlesource.com branch for a Clang version."""
+    if prebuilt_map and version in prebuilt_map:
+        rev, _ = prebuilt_map[version]
+        matched = find_release_branch_for_rev(rev, remote_heads)
+        if matched:
+            return matched
+
+    fallback = KNOWN_ANDROID_BRANCHES.get(version)
 
     if fallback and fallback in remote_heads:
         return fallback
@@ -160,6 +244,11 @@ def resolve_branch_for_version(version: str, remote_heads: Mapping[str, str]) ->
 
     if version in remote_heads:
         return version
+
+    if 'upstream-main' in remote_heads and version.isdigit():
+        max_known = max((int(k) for k in KNOWN_ANDROID_BRANCHES if k.isdigit()), default=0)
+        if int(version) > max_known:
+            return 'upstream-main'
 
     return None
 
@@ -210,10 +299,21 @@ def fetch_android_version(revision_or_branch: str) -> str | None:
     return None
 
 
-def resolve_target_version(version: str, source_branch: str) -> str:
-    """Resolve target version string following AndroidVersion.txt or fallback table."""
-    if version == '24':
-        return '24.0.0-rc1'
+def resolve_target_version(
+    version: str,
+    source_branch: str,
+    prebuilt_map: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    """Resolve target version string following AndroidVersion.txt, trunk -rc1 rule, or fallback table."""
+    if is_trunk_branch(source_branch):
+        return f'{version}.0.0-rc1'
+
+    if prebuilt_map and version in prebuilt_map:
+        rev, ver_str = prebuilt_map[version]
+        rev_base = re.sub(r'[a-z]+$', '', rev)
+        if rev in source_branch or rev_base in source_branch:
+            print(f"[INFO] Discovered AOSP AndroidVersion.txt for Clang {version} ({source_branch}): {ver_str}", flush=True)
+            return ver_str
 
     fetched = fetch_android_version(source_branch)
     if fetched:
@@ -230,6 +330,7 @@ def is_branch_configured_on_remote(
     target_branch: str,
     version: str,
     target_version: str,
+    source_branch: str,
     token: str,
 ) -> tuple[bool, str]:
     """Check if remote branch on target_repo already has AndroidVersion.txt and LLVMVersion.cmake aligned."""
@@ -264,7 +365,7 @@ def is_branch_configured_on_remote(
             exp_major = parts[0]
             exp_minor = parts[1] if len(parts) > 1 else '0'
             exp_patch = parts[2].split('-')[0] if len(parts) > 2 else '0'
-            exp_suffix = '-rc1' if version == '24' else '""'
+            exp_suffix = '-rc1' if is_trunk_branch(source_branch) else '""'
 
             m_s = re.search(r'set\(LLVM_VERSION_SUFFIX\s+([^)]*)\)', content_cmake)
             if not m_s or m_s.group(1).strip() != exp_suffix:
@@ -315,30 +416,35 @@ def is_branch_configured_on_remote(
 
 
 def apply_android_version(
-    repo_dir: Path, version: str, source_branch: str, upstream_sha: str = ''
+    repo_dir: Path,
+    version: str,
+    source_branch: str,
+    upstream_sha: str = '',
+    prebuilt_map: Mapping[str, tuple[str, str]] | None = None,
 ) -> str:
     """Update cmake/Modules/LLVMVersion.cmake to match AndroidVersion.txt and remove git suffix."""
     print(
         f"[INFO] [STAGE 2/4] Aligning LLVM version with AndroidVersion.txt in cmake/Modules/LLVMVersion.cmake...",
         flush=True,
     )
+    trunk = is_trunk_branch(source_branch)
     version_file = repo_dir / 'cmake' / 'Modules' / 'LLVMVersion.cmake'
     if not version_file.exists():
         print(f"[WARN] {version_file} not found, skipping version update.", flush=True)
-        return '24.0.0-rc1' if version == '24' else f"{version}.0.0"
+        return f'{version}.0.0-rc1' if trunk else f'{version}.0.0'
 
-    target_version = resolve_target_version(version, source_branch)
+    target_version = resolve_target_version(version, source_branch, prebuilt_map)
 
-    # For Clang 24 (upstream trunk), retain -rc1 suffix per convention
-    if version == '24':
-        major, minor, patch = '24', '0', '0'
+    # Unreleased trunk branches retain -rc1 suffix; AOSP release branches follow AndroidVersion.txt with no suffix
+    if trunk:
+        major, minor, patch = version, '0', '0'
         suffix_desc = '-rc1'
         suffix_cmake = 'set(LLVM_VERSION_SUFFIX -rc1)'
     else:
         parts = target_version.split('.')
         major = parts[0]
         minor = parts[1] if len(parts) > 1 else '0'
-        patch = parts[2] if len(parts) > 2 else '0'
+        patch = parts[2].split('-')[0] if len(parts) > 2 else '0'
         suffix_desc = "''"
         suffix_cmake = 'set(LLVM_VERSION_SUFFIX "")'
 
@@ -368,7 +474,7 @@ def apply_android_version(
     # Write or update AndroidVersion.txt at repo root
     android_version_file = repo_dir / 'AndroidVersion.txt'
     m = re.search(r'r\d+[a-z]?', source_branch)
-    aosp_rev_tag = m.group(0) if m else ('upstream-main' if version == '24' else 'unknown')
+    aosp_rev_tag = m.group(0) if m else ('upstream-main' if trunk else 'unknown')
     android_version_content = f"{target_version}\nbased on {aosp_rev_tag}\n"
 
     android_version_changed = False
@@ -399,7 +505,7 @@ def apply_android_version(
     run_cmd(['git', 'add'] + files_to_add, cwd=repo_dir)
 
     sha_str = f" ({upstream_sha[:12]})" if upstream_sha else ""
-    if version == '24':
+    if trunk:
         commit_title = f"Sync with upstream Google LLVM main (v{target_version})"
         commit_body = (
             f"Sync with upstream Google Android toolchain/llvm-project:\n"
@@ -649,6 +755,7 @@ def sync_single_version(
     existing_tags: Mapping[str, str],
     chunks: int = DEFAULT_CHUNKS,
     dry_run: bool = False,
+    prebuilt_map: Mapping[str, tuple[str, str]] | None = None,
 ) -> None:
     """Perform complete sync cycle for a single Clang version."""
     target_branch = f"clang-{version}"
@@ -658,7 +765,7 @@ def sync_single_version(
     print(f" Starting sync for Clang {version}: {source_branch} ({upstream_sha[:12]}) -> {target_branch}")
     print(f"{'=' * 60}")
 
-    target_version = resolve_target_version(version, source_branch)
+    target_version = resolve_target_version(version, source_branch, prebuilt_map)
 
     if dry_run:
         print(f"[DRY-RUN] Would clone {source_url} (branch: {source_branch}) to {version_dir}")
@@ -675,8 +782,8 @@ def sync_single_version(
         # Checkout branch name
         run_cmd(['git', 'checkout', '-B', target_branch], cwd=version_dir)
 
-        # Align LLVM version with AndroidVersion.txt without suffix for all versions
-        apply_android_version(version_dir, version, source_branch, upstream_sha)
+        # Align LLVM version with AndroidVersion.txt without suffix for AOSP release branches
+        apply_android_version(version_dir, version, source_branch, upstream_sha, prebuilt_map)
 
         # Run filter-repo
         rewrite_git_history(version_dir, author_name, author_email)
@@ -775,23 +882,28 @@ def main() -> None:
     remote_heads = query_remote_heads(args.source_url)
     print(f"[INFO] Found {len(remote_heads)} remote heads.")
 
+    print("[INFO] Discovering AOSP Clang prebuilt releases...")
+    prebuilt_map = discover_prebuilt_versions()
+    print(f"[INFO] Discovered {len(prebuilt_map)} prebuilt major versions: {prebuilt_map}")
+
     print(f"[INFO] Querying existing tags from target repository ({args.target_repo})...")
     existing_tags = query_remote_tags(args.target_repo)
     print(f"[INFO] Found {len(existing_tags)} tags on target repository.")
 
     for raw_version in args.versions:
         version = normalize_version(raw_version)
-        source_branch = resolve_branch_for_version(version, remote_heads)
+        source_branch = resolve_branch_for_version(version, remote_heads, prebuilt_map)
         if not source_branch:
             print(f"\n{'=' * 60}", flush=True)
             print(f" [WARN] Clang version '{raw_version}' is not recognized or available in Android LLVM.", flush=True)
-            print(f" Supported versions: {', '.join(sorted(KNOWN_ANDROID_BRANCHES.keys()))}. Skipping!", flush=True)
+            supported = sorted(set(KNOWN_ANDROID_BRANCHES.keys()) | set(prebuilt_map.keys()))
+            print(f" Supported versions: {', '.join(supported)}. Skipping!", flush=True)
             print(f"{'=' * 60}", flush=True)
             continue
 
         upstream_sha = remote_heads.get(source_branch, '')
 
-        target_version = resolve_target_version(version, source_branch)
+        target_version = resolve_target_version(version, source_branch, prebuilt_map)
 
         # Check if version is already synced
         expected_tag = f"synced-clang-{version}-{upstream_sha[:12]}"
@@ -807,6 +919,7 @@ def main() -> None:
                 target_branch=target_branch,
                 version=version,
                 target_version=target_version,
+                source_branch=source_branch,
                 token=args.token,
             )
 
@@ -837,6 +950,7 @@ def main() -> None:
             existing_tags=existing_tags,
             chunks=args.chunks,
             dry_run=args.dry_run,
+            prebuilt_map=prebuilt_map,
         )
 
     # Clean up working directory

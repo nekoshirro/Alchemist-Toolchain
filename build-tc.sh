@@ -252,7 +252,7 @@ get_aosp_info() {
             21) rev="r574158" ;;
             22) rev="r596125" ;;
             23) rev="r614150" ;;
-            24) rev="upstream-main" ;;
+            24) rev="r639965" ;;
             *)  rev="unknown" ;;
         esac
     fi
@@ -263,7 +263,7 @@ get_aosp_info() {
 get_aosp_base_desc() {
     local ver="$1"
     local rev="$2"
-    if [[ "$ver" == "24" ]] || [[ "$rev" == *"upstream"* ]] || [[ "$rev" == *"Upstream"* ]]; then
+    if [[ "$rev" == *"upstream"* ]] || [[ "$rev" == *"Upstream"* ]]; then
         echo "Based on LLVM Upstream Main (Trunk)"
     else
         echo "Based on Google AOSP Clang version $rev"
